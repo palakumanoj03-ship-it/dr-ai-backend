@@ -19,7 +19,7 @@ app.add_middleware(
 
 # --- CONFIGURATION ---
 # We now read the key from an Environment Variable for safety
-GOOGLE_API_KEY = os.environ.get("GEMINI_API_KEY")
+
 
 if GOOGLE_API_KEY:
     genai.configure(api_key=GOOGLE_API_KEY)
