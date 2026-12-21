@@ -1,11 +1,14 @@
 import base64
 import json
+import math
 import os
 import re
+import urllib.parse
+import urllib.request
 from typing import Any, Dict, List, Optional
 
 import google.generativeai as genai
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
@@ -439,6 +442,170 @@ def home():
         "model": DETECTED_MODEL,
         "key_configured": bool(GOOGLE_API_KEY),
         "agent_enabled": True,
+        "nearby_hospitals_enabled": True,
+    }
+
+
+OVERPASS_MIRRORS = (
+    "https://overpass-api.de/api/interpreter",
+    "https://overpass.kumi.systems/api/interpreter",
+)
+
+
+def haversine_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    earth_radius_km = 6371.0
+    dlat = math.radians(lat2 - lat1)
+    dlon = math.radians(lon2 - lon1)
+    a = (
+        math.sin(dlat / 2) ** 2
+        + math.cos(math.radians(lat1))
+        * math.cos(math.radians(lat2))
+        * math.sin(dlon / 2) ** 2
+    )
+    return 2 * earth_radius_km * math.asin(min(1.0, math.sqrt(a)))
+
+
+def build_overpass_query(lat: float, lng: float, radius_m: int, category: str, specialist: str) -> str:
+    cat = (category or "all").strip().lower()
+    spec = (specialist or "").strip().lower()
+    include_dentist = "dent" in spec
+
+    clauses: List[str] = []
+    if cat == "hospital":
+        clauses.append(f'nwr["amenity"="hospital"](around:{radius_m},{lat},{lng});')
+    elif cat == "clinic":
+        clauses.append(f'nwr["amenity"="clinic"](around:{radius_m},{lat},{lng});')
+        clauses.append(f'nwr["amenity"="doctors"](around:{radius_m},{lat},{lng});')
+        if include_dentist:
+            clauses.append(f'nwr["amenity"="dentist"](around:{radius_m},{lat},{lng});')
+    elif cat == "pharmacy":
+        clauses.append(f'nwr["amenity"="pharmacy"](around:{radius_m},{lat},{lng});')
+    else:
+        clauses.append(f'nwr["amenity"="hospital"](around:{radius_m},{lat},{lng});')
+        clauses.append(f'nwr["amenity"="clinic"](around:{radius_m},{lat},{lng});')
+        clauses.append(f'nwr["amenity"="pharmacy"](around:{radius_m},{lat},{lng});')
+        if include_dentist:
+            clauses.append(f'nwr["amenity"="dentist"](around:{radius_m},{lat},{lng});')
+
+    body = "\n  ".join(clauses)
+    return f"[out:json][timeout:12];\n(\n  {body}\n);\nout center tags 60;"
+
+
+def format_osm_address(tags: Dict[str, Any]) -> str:
+    full = str(tags.get("addr:full", "")).strip()
+    if full:
+        return full
+    parts = [
+        str(tags.get("addr:housenumber", "")).strip(),
+        str(tags.get("addr:street", "")).strip(),
+        str(tags.get("addr:suburb", "")).strip(),
+        str(tags.get("addr:city", "")).strip(),
+    ]
+    return ", ".join([p for p in parts if p])
+
+
+@app.get("/nearby-hospitals")
+def get_nearby_hospitals(
+    lat: float = Query(..., ge=-90.0, le=90.0),
+    lng: float = Query(..., ge=-180.0, le=180.0),
+    radius_m: int = Query(5000, ge=500, le=25000),
+    category: str = Query("all"),
+    specialist: str = Query(""),
+):
+    """Fetch real nearby hospitals, clinics, and pharmacies from OpenStreetMap Overpass API."""
+    query = build_overpass_query(lat, lng, radius_m, category, specialist)
+    encoded_data = urllib.parse.urlencode({"data": query}).encode("utf-8")
+
+    osm_payload: Optional[Dict[str, Any]] = None
+    last_err: Optional[Exception] = None
+
+    for mirror in OVERPASS_MIRRORS:
+        try:
+            req = urllib.request.Request(
+                mirror,
+                data=encoded_data,
+                headers={
+                    "User-Agent": "DrAIHospitalAssistant/1.0 (https://github.com/palakumanoj03-ship-it/dr-ai-backend)",
+                    "Content-Type": "application/x-www-form-urlencoded",
+                },
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=14) as resp:
+                osm_payload = json.loads(resp.read().decode("utf-8"))
+                break
+        except Exception as e:
+            last_err = e
+            print(f"Overpass mirror failed ({mirror}): {e}")
+
+    if osm_payload is None:
+        raise HTTPException(
+            status_code=502,
+            detail=f"Could not fetch live places from OpenStreetMap: {str(last_err)[:160]}",
+        )
+
+    elements = osm_payload.get("elements") or []
+    seen = set()
+    items: List[Dict[str, Any]] = []
+
+    for el in elements:
+        tags = el.get("tags") or {}
+        name = str(tags.get("name") or tags.get("name:en") or "").strip()
+        if not name:
+            continue
+
+        el_lat = el.get("lat")
+        el_lng = el.get("lon")
+        if el_lat is None or el_lng is None:
+            center = el.get("center") or {}
+            el_lat = center.get("lat")
+            el_lng = center.get("lon")
+        if el_lat is None or el_lng is None:
+            continue
+
+        try:
+            el_lat_f = float(el_lat)
+            el_lng_f = float(el_lng)
+        except (TypeError, ValueError):
+            continue
+
+        dedupe_key = (name.lower(), round(el_lat_f, 3), round(el_lng_f, 3))
+        if dedupe_key in seen:
+            continue
+        seen.add(dedupe_key)
+
+        amenity = str(tags.get("amenity", "hospital")).strip().lower()
+        phone = str(tags.get("phone") or tags.get("contact:phone") or "").strip()
+        opening_hours = str(tags.get("opening_hours") or "").strip()
+        is_24_7 = "24/7" in opening_hours.lower()
+        emergency = str(tags.get("emergency") or "").strip().lower() == "yes"
+        spec_hint = str(tags.get("healthcare:speciality") or "").replace(";", ", ").strip()
+        dist_km = round(haversine_km(lat, lng, el_lat_f, el_lng_f), 2)
+
+        items.append(
+            {
+                "name": name,
+                "type": amenity,
+                "lat": el_lat_f,
+                "lng": el_lng_f,
+                "distance_km": dist_km,
+                "phone": phone,
+                "address": format_osm_address(tags),
+                "opening_hours": opening_hours,
+                "is_24_7": is_24_7,
+                "emergency": emergency,
+                "specialist_hint": spec_hint,
+            }
+        )
+
+    # Sort nearest-first; prefer 24/7 or emergency slightly if distances match
+    items.sort(key=lambda x: (x["distance_km"], not x["is_24_7"], not x["emergency"]))
+
+    return {
+        "count": len(items[:35]),
+        "source": "openstreetmap_overpass",
+        "radius_m": radius_m,
+        "category": (category or "all").lower(),
+        "hospitals": items[:35],
     }
 
 
