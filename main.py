@@ -55,31 +55,74 @@ Follow these rules strictly:
 """
 
 
-def get_working_model_name() -> str:
+EXCLUDED_MODEL_KEYWORDS = (
+    "tts",
+    "image",
+    "embedding",
+    "computer-use",
+    "robotics",
+    "deep-research",
+    "antigravity",
+    "transcribe",
+    "lyria",
+    "nano-banana",
+    "gemma",
+    "customtools",
+)
+
+
+def get_candidate_models() -> List[str]:
+    priority = [
+        "models/gemini-flash-latest",
+        "models/gemini-3-flash-preview",
+        "models/gemini-3.5-flash",
+        "models/gemini-3.1-flash-lite",
+        "models/gemini-2.5-flash-lite",
+        "models/gemini-flash-lite-latest",
+        "models/gemini-2.5-flash",
+        "models/gemini-2.5-pro",
+    ]
+    if not GOOGLE_API_KEY:
+        return priority
+
     try:
-        if not GOOGLE_API_KEY:
-            return "models/gemini-2.5-flash"
-        models = [
+        available = [
             m.name
             for m in genai.list_models()
             if "generateContent" in m.supported_generation_methods
         ]
-        priority = [
-            "models/gemini-2.5-flash",
-            "models/gemini-flash-latest",
-            "models/gemini-2.5-flash-lite",
-            "models/gemini-2.5-pro",
+        filtered = [
+            m
+            for m in available
+            if "gemini" in m.lower()
+            and not any(bad in m.lower() for bad in EXCLUDED_MODEL_KEYWORDS)
         ]
+        ordered: List[str] = []
         for p in priority:
-            if p in models:
-                return p
-        return models[0] if models else "models/gemini-2.5-flash"
+            if p in filtered and p not in ordered:
+                ordered.append(p)
+        for m in filtered:
+            if m not in ordered:
+                ordered.append(m)
+        return ordered if ordered else priority
     except Exception as e:
         print(f"Error detecting models: {e}")
-        return "models/gemini-2.5-flash"
+        return priority
 
 
-DETECTED_MODEL = get_working_model_name()
+def is_model_unavailable_error(err: Exception) -> bool:
+    msg = str(err).lower()
+    return (
+        "404" in msg
+        or "no longer available" in msg
+        or "not found" in msg
+        or "not supported for generatecontent" in msg
+        or "deprecated" in msg
+    )
+
+
+CANDIDATE_MODELS = get_candidate_models()
+DETECTED_MODEL = CANDIDATE_MODELS[0]
 
 # --- TOOL DEFINITIONS FOR NATIVE GEMINI FUNCTION CALLING ---
 AGENT_TOOLS = [
@@ -394,6 +437,7 @@ def home():
 
 @app.post("/agent")
 async def run_agent(data: AgentRequest):
+    global DETECTED_MODEL
     if not GOOGLE_API_KEY:
         return {
             "response": "Server configuration error: GEMINI_API_KEY is missing on the backend.",
@@ -402,19 +446,11 @@ async def run_agent(data: AgentRequest):
             "actions": [],
         }
 
-    try:
-        model = genai.GenerativeModel(
-            model_name=DETECTED_MODEL,
-            system_instruction=AGENT_SYSTEM_PROMPT,
-            tools=AGENT_TOOLS,
-        )
+    context_block = format_patient_context(data.patient_context, data.language)
+    user_parts: List[Any] = [f"{context_block}\n\nUser Message: {data.message}"]
 
-        chat = model.start_chat(history=clean_history(data.history))
-
-        context_block = format_patient_context(data.patient_context, data.language)
-        user_parts: List[Any] = [f"{context_block}\n\nUser Message: {data.message}"]
-
-        if data.image_base64:
+    if data.image_base64:
+        try:
             image_bytes = base64.b64decode(data.image_base64)
             user_parts.append(
                 {
@@ -422,67 +458,90 @@ async def run_agent(data: AgentRequest):
                     "data": image_bytes,
                 }
             )
+        except Exception as img_err:
+            print(f"Invalid image_base64: {img_err}")
 
-        response = chat.send_message(user_parts)
+    models_to_try = [DETECTED_MODEL] + [m for m in CANDIDATE_MODELS if m != DETECTED_MODEL]
+    last_error: Optional[Exception] = None
 
-        actions: List[Dict[str, Any]] = []
-        doctor_type = "None"
-        is_emergency = False
+    for model_name in models_to_try:
+        try:
+            model = genai.GenerativeModel(
+                model_name=model_name,
+                system_instruction=AGENT_SYSTEM_PROMPT,
+                tools=AGENT_TOOLS,
+            )
 
-        # Agent tool-calling loop (capped for safety and latency)
-        for _ in range(4):
-            fn_calls = extract_function_calls(response)
-            if not fn_calls:
-                break
+            chat = model.start_chat(history=clean_history(data.history))
+            response = chat.send_message(user_parts)
 
-            fn_response_parts = []
-            for fc in fn_calls:
-                args = dict(fc.args) if fc.args else {}
-                processed = process_tool_call(fc.name, args)
-                action = processed["action"]
-                if action:
-                    actions.append(action)
-                    if action["type"] == "OPEN_HOSPITALS":
-                        doctor_type = action["specialist"]
-                    elif action["type"] == "SHARE_SUMMARY" and doctor_type == "None":
-                        doctor_type = action["specialist"]
-                    elif action["type"] == "PROMPT_SOS":
-                        is_emergency = True
+            actions: List[Dict[str, Any]] = []
+            doctor_type = "None"
+            is_emergency = False
 
-                fn_response_parts.append(
-                    {
-                        "function_response": {
-                            "name": fc.name,
-                            "response": processed["tool_response"],
+            # Agent tool-calling loop (capped for safety and latency)
+            for _ in range(4):
+                fn_calls = extract_function_calls(response)
+                if not fn_calls:
+                    break
+
+                fn_response_parts = []
+                for fc in fn_calls:
+                    args = dict(fc.args) if fc.args else {}
+                    processed = process_tool_call(fc.name, args)
+                    action = processed["action"]
+                    if action:
+                        actions.append(action)
+                        if action["type"] == "OPEN_HOSPITALS":
+                            doctor_type = action["specialist"]
+                        elif action["type"] == "SHARE_SUMMARY" and doctor_type == "None":
+                            doctor_type = action["specialist"]
+                        elif action["type"] == "PROMPT_SOS":
+                            is_emergency = True
+
+                    fn_response_parts.append(
+                        {
+                            "function_response": {
+                                "name": fc.name,
+                                "response": processed["tool_response"],
+                            }
                         }
-                    }
-                )
+                    )
 
-            response = chat.send_message(fn_response_parts)
+                response = chat.send_message(fn_response_parts)
 
-        final_text = extract_text(response)
-        if not final_text:
-            if actions:
-                final_text = "I have prepared the requested action(s) for your confirmation. (I am an AI, not a real doctor.)"
-            else:
-                final_text = "I am here to help. Could you tell me a little more about your symptoms? (I am an AI, not a real doctor.)"
+            # Promote working model so subsequent requests are fast
+            DETECTED_MODEL = model_name
 
-        if is_emergency_text(data.message) or is_emergency_text(final_text):
-            is_emergency = True
+            final_text = extract_text(response)
+            if not final_text:
+                if actions:
+                    final_text = "I have prepared the requested action(s) for your confirmation. (I am an AI, not a real doctor.)"
+                else:
+                    final_text = "I am here to help. Could you tell me a little more about your symptoms? (I am an AI, not a real doctor.)"
 
-        return {
-            "response": final_text,
-            "is_emergency": is_emergency,
-            "doctor_type": doctor_type,
-            "actions": actions,
-        }
-    except Exception as e:
-        return {
-            "response": f"Agent Error: {str(e)[:120]}",
-            "is_emergency": False,
-            "doctor_type": "None",
-            "actions": [],
-        }
+            if is_emergency_text(data.message) or is_emergency_text(final_text):
+                is_emergency = True
+
+            return {
+                "response": final_text,
+                "is_emergency": is_emergency,
+                "doctor_type": doctor_type,
+                "actions": actions,
+            }
+        except Exception as e:
+            last_error = e
+            print(f"Agent error with {model_name}: {e}")
+            if is_model_unavailable_error(e):
+                continue
+            break
+
+    return {
+        "response": f"Agent Error: {str(last_error)[:280] if last_error else 'No working model found.'}",
+        "is_emergency": False,
+        "doctor_type": "None",
+        "actions": [],
+    }
 
 
 @app.post("/chat")
