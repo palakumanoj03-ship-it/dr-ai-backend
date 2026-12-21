@@ -73,13 +73,14 @@ EXCLUDED_MODEL_KEYWORDS = (
 
 def get_candidate_models() -> List[str]:
     priority = [
-        "models/gemini-flash-latest",
         "models/gemini-3-flash-preview",
-        "models/gemini-3.5-flash",
         "models/gemini-3.1-flash-lite",
         "models/gemini-2.5-flash-lite",
+        "models/gemini-3.5-flash-lite",
+        "models/gemini-3.5-flash",
         "models/gemini-flash-lite-latest",
         "models/gemini-2.5-flash",
+        "models/gemini-flash-latest",
         "models/gemini-2.5-pro",
     ]
     if not GOOGLE_API_KEY:
@@ -118,6 +119,12 @@ def is_model_unavailable_error(err: Exception) -> bool:
         or "not found" in msg
         or "not supported for generatecontent" in msg
         or "deprecated" in msg
+        or "timeout" in msg
+        or "deadline" in msg
+        or "503" in msg
+        or "504" in msg
+        or "429" in msg
+        or "unavailable" in msg
     )
 
 
@@ -436,7 +443,7 @@ def home():
 
 
 @app.post("/agent")
-async def run_agent(data: AgentRequest):
+def run_agent(data: AgentRequest):
     global DETECTED_MODEL
     if not GOOGLE_API_KEY:
         return {
@@ -473,7 +480,7 @@ async def run_agent(data: AgentRequest):
             )
 
             chat = model.start_chat(history=clean_history(data.history))
-            response = chat.send_message(user_parts)
+            response = chat.send_message(user_parts, request_options={"timeout": 12})
 
             actions: List[Dict[str, Any]] = []
             doctor_type = "None"
@@ -508,7 +515,7 @@ async def run_agent(data: AgentRequest):
                         }
                     )
 
-                response = chat.send_message(fn_response_parts)
+                response = chat.send_message(fn_response_parts, request_options={"timeout": 12})
 
             # Promote working model so subsequent requests are fast
             DETECTED_MODEL = model_name
@@ -528,6 +535,7 @@ async def run_agent(data: AgentRequest):
                 "is_emergency": is_emergency,
                 "doctor_type": doctor_type,
                 "actions": actions,
+                "model_used": model_name,
             }
         except Exception as e:
             last_error = e
@@ -545,7 +553,7 @@ async def run_agent(data: AgentRequest):
 
 
 @app.post("/chat")
-async def chat_with_ai(data: ChatRequest):
+def chat_with_ai(data: ChatRequest):
     if not GOOGLE_API_KEY:
         return {"response": "Server configuration error: API Key missing.", "is_emergency": False, "doctor_type": "None"}
 
@@ -556,7 +564,7 @@ async def chat_with_ai(data: ChatRequest):
             system_instruction=SYSTEM_PROMPT,
         )
         chat = model.start_chat(history=clean_history(data.history))
-        response = chat.send_message(data.message)
+        response = chat.send_message(data.message, request_options={"timeout": 12})
 
         text = response.text
         clean_json = re.sub(r"```json\n?|```", "", text).strip()
@@ -577,7 +585,7 @@ async def chat_with_ai(data: ChatRequest):
 
 
 @app.post("/analyze-symptoms")
-async def analyze_symptoms(data: SymptomAnalysisRequest):
+def analyze_symptoms(data: SymptomAnalysisRequest):
     if not GOOGLE_API_KEY:
         return {
             "doctor_type": "General Physician",
@@ -593,7 +601,7 @@ async def analyze_symptoms(data: SymptomAnalysisRequest):
             f'"symptoms_detected": "{data.symptoms}"}}'
         )
         model = genai.GenerativeModel(model_name=DETECTED_MODEL)
-        resp = model.generate_content(prompt)
+        resp = model.generate_content(prompt, request_options={"timeout": 12})
         clean_text = re.sub(r"```json\n?|```", "", resp.text).strip()
         match = re.search(r"\{.*\}", clean_text, re.DOTALL)
         result = json.loads(match.group(0) if match else clean_text)
